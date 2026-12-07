@@ -5,7 +5,7 @@ let
 in
 {
   options.services.breed-api = {
-    enable = lib.mkEnableOption "Breed API service (Rust + C++ media API and Discord Activity host)";
+    enable = lib.mkEnableOption "Breed API service (Go media API and Discord Activity host)";
 
     package = lib.mkOption {
       type = lib.types.package;
@@ -65,7 +65,7 @@ in
     users.groups.${cfg.user} = { };
 
     systemd.services.breed-api = {
-      description = "Breed API (Rust + C++ media service, Discord Activity host)";
+      description = "Breed API (Go media service, Discord Activity host)";
       wantedBy = [ "multi-user.target" ];
       after = [ "network.target" ];
 
@@ -76,6 +76,18 @@ in
         FONTS_DIR = cfg.fontsDir;
         TESSDATA_DIR = cfg.tessdataDir;
         MALLOC_ARENA_MAX = "2";
+        GAMES_FILE = "/var/lib/breed-api/games.json";
+        RPS_FILE = "/var/lib/breed-api/rps.json";
+        HANGMAN_FILE = "/var/lib/breed-api/hangman.json";
+        MEMORY_FILE = "/var/lib/breed-api/memory.json";
+        WYR_FILE = "/var/lib/breed-api/wyr.json";
+        WORDRACE_FILE = "/var/lib/breed-api/wordrace.json";
+        PATH = lib.makeBinPath [
+          pkgs.yt-dlp
+          pkgs.ffmpeg
+          pkgs.tesseract
+          pkgs.uv
+        ];
       };
 
       serviceConfig = {
@@ -83,6 +95,7 @@ in
         ExecStart = "${cfg.package}/bin/serve";
         User = cfg.user;
         Group = cfg.user;
+        StateDirectory = "breed-api";
         Restart = "on-failure";
         RestartSec = 5;
         EnvironmentFile = lib.mkIf (cfg.environmentFile != null) cfg.environmentFile;

@@ -18,6 +18,21 @@
         {
           default = self.packages.${system}.serve;
 
+          frontend = pkgs.buildNpmPackage {
+            pname = "breed-frontend";
+            version = "1.0.0";
+            src = lib.cleanSourceWith {
+              src = ./TS;
+              filter =
+                path: _type:
+                !(lib.hasPrefix (toString ./TS/node_modules) (toString path));
+            };
+            npmDepsHash = "sha256-vlUswiE/o3fQIkbgaWFDytQ8PRbqT63oMurWTeV0QJs=";
+            installPhase = ''
+              npm run build -- --outDir $out --emptyOutDir
+            '';
+          };
+
           serve = pkgs.buildGoModule {
             pname = "breed-api";
             version = "1.0.0";
@@ -27,12 +42,33 @@
                 path: _type:
                 let
                   p = toString path;
+                  base = builtins.baseNameOf p;
+                  gitDir = toString ./.git;
                 in
-                !(lib.hasPrefix (toString ./.git) p)
-                && !(lib.hasPrefix (toString ./result) p);
+                !(p == gitDir || lib.hasPrefix (gitDir + "/") p)
+                && !(lib.hasPrefix (toString ./result) p)
+                && !(lib.hasPrefix (toString ./TS/node_modules) p)
+                && !(lib.hasPrefix (toString ./server/ui/assets) p)
+                && !(builtins.elem base [
+                  "config.json"
+                  "keys.json"
+                  "games.json"
+                  "rps.json"
+                  "hangman.json"
+                  "memory.json"
+                  "wyr.json"
+                  "wordrace.json"
+                ])
+                && !(lib.hasSuffix ".tmp" base);
             };
-            vendorHash = "sha256-RTEhJOXb0C9bEcsfvphA6RGwNX/BH5/7Vv+0P89NEzU=";
+            vendorHash = "sha256-2sWz8XaSdxNG8N9k1MSAszzWC0+KtmNSqqvqpl4gljc=";
             subPackages = [ "server" ];
+
+            preBuild = ''
+              cp ${self.packages.${system}.frontend}/activity.html server/ui/activity.html
+              rm -rf server/ui/assets
+              cp -r ${self.packages.${system}.frontend}/assets server/ui/assets
+            '';
 
             postInstall = ''
               mv $out/bin/server $out/bin/serve
@@ -61,6 +97,7 @@
           default = pkgs.mkShell {
             packages = with pkgs; [
               go
+              bun
               yt-dlp
               ffmpeg
               tesseract

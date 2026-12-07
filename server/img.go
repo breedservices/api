@@ -14,11 +14,11 @@ import (
 	"sync"
 
 	_ "golang.org/x/image/bmp"
+	xdraw "golang.org/x/image/draw"
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/basicfont"
 	"golang.org/x/image/font/opentype"
 	"golang.org/x/image/font/sfnt"
-	xdraw "golang.org/x/image/draw"
 	"golang.org/x/image/math/fixed"
 	_ "golang.org/x/image/tiff"
 	_ "golang.org/x/image/webp"
@@ -45,6 +45,14 @@ func toNRGBA(img image.Image) *image.NRGBA {
 }
 
 func decodeImg(b []byte) *image.NRGBA {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(b))
+	if err != nil {
+		return nil
+	}
+	w, h := cfg.Width, cfg.Height
+	if w < 1 || h < 1 || w > 20000 || h > 20000 || int64(w)*int64(h) > 25<<20 {
+		return nil
+	}
 	img, _, err := image.Decode(bytes.NewReader(b))
 	if err != nil {
 		return nil
@@ -97,27 +105,46 @@ func fontsDir() string {
 	return "fonts"
 }
 
-func fontBytes(name string) []byte {
+func fontFile(name string) (string, []byte) {
+	name = filepath.Base(name)
 	dir := fontsDir()
 	for _, n := range []string{name, "poppins.semibold.ttf", "Banita.ttf", "Qilka-Bold copy.otf"} {
 		if b, err := os.ReadFile(filepath.Join(dir, n)); err == nil && len(b) > 0 {
-			return b
+			return n, b
 		}
 	}
-	return nil
+	return "", nil
 }
 
-var faceCache sync.Map
+func fontBytes(name string) []byte {
+	_, b := fontFile(name)
+	return b
+}
+
+var (
+	faceMu    sync.Mutex
+	faceCache = map[string]font.Face{}
+)
 
 func fontFace(name string, size float64) font.Face {
-	key := fmt.Sprintf("%s|%g", name, size)
-	if v, ok := faceCache.Load(key); ok {
-		return v.(font.Face)
+	reqKey := fmt.Sprintf("%s|%g", filepath.Base(name), size)
+	faceMu.Lock()
+	if v, ok := faceCache[reqKey]; ok {
+		faceMu.Unlock()
+		return v
 	}
-	b := fontBytes(name)
+	faceMu.Unlock()
+	used, b := fontFile(name)
 	if b == nil {
 		return basicfont.Face7x13
 	}
+	key := fmt.Sprintf("%s|%g", used, size)
+	faceMu.Lock()
+	if v, ok := faceCache[key]; ok {
+		faceMu.Unlock()
+		return v
+	}
+	faceMu.Unlock()
 	f, err := opentype.Parse(b)
 	if err != nil {
 		f2, err2 := sfnt.Parse(b)
@@ -130,7 +157,15 @@ func fontFace(name string, size float64) font.Face {
 	if err != nil {
 		return basicfont.Face7x13
 	}
-	faceCache.Store(key, face)
+	faceMu.Lock()
+	if len(faceCache) >= 64 {
+		faceCache = map[string]font.Face{}
+	}
+	faceCache[key] = face
+	if reqKey != key {
+		faceCache[reqKey] = face
+	}
+	faceMu.Unlock()
 	return face
 }
 

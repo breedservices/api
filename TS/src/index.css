@@ -1,0 +1,77 @@
+@import "tailwindcss";
+
+body {
+  background: radial-gradient(120% 90% at 50% 0%, #33102a 0%, #1d0a18 55%, #12060e 100%);
+  color: #f3e3ec;
+  font-family: "gg sans", "Segoe UI", system-ui, -apple-system, sans-serif;
+  margin: 0;
+  min-height: 100dvh;
+}
+
+@keyframes rise {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes pop {
+  0% { transform: scale(.6); }
+  60% { transform: scale(1.12); }
+  100% { transform: scale(1); }
+}
+@keyframes winpulse {
+  0%, 100% { filter: brightness(1); }
+  50% { filter: brightness(1.35); }
+}
+.rise { animation: rise .35s ease both; }
+
+.cell {
+  width: 100%; aspect-ratio: 1; font-size: 40px; font-weight: 800; line-height: 1;
+  background: rgba(43, 18, 32, .9); color: #f3e3ec; border: 1px solid #452035; border-radius: 16px; cursor: pointer;
+  user-select: none; -webkit-user-select: none; touch-action: manipulation;
+  transition: background .15s, border-color .15s;
+  display: flex; align-items: center; justify-content: center;
+}
+.cell:hover:not(:disabled) { border-color: #ff5c8a; }
+.cell:disabled { cursor: default; }
+.cell.x { color: #ff7aa2; }
+.cell.o { color: #c4b5fd; }
+.cellfilled { animation: pop .18s ease both; }
+.cell.win { background: #1a7f4b; color: #fff; animation: winpulse .9s ease-in-out infinite; }
+
+@media (max-width: 480px) {
+  .cell { font-size: 34px; border-radius: 12px; }
+}
+@media (max-width: 320px) {
+  .cell { font-size: 28px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rise, .cell, .cellfilled { animation: none; }
+}
+.resulticon { animation: pop .35s ease both; }
+
+@keyframes shake {
+  10%, 90% { transform: translateX(-1px); }
+  20%, 80% { transform: translateX(2px); }
+  30%, 50%, 70% { transform: translateX(-4px); }
+  40%, 60% { transform: translateX(4px); }
+}
+@keyframes flipin {
+  from { transform: perspective(200px) rotateY(90deg) scale(.7); opacity: 0; }
+  to { transform: none; opacity: 1; }
+}
+@keyframes letterpop {
+  from { transform: scale(.4); opacity: 0; }
+  70% { transform: scale(1.15); }
+  to { transform: none; opacity: 1; }
+}
+@keyframes glowpulse {
+  0%, 100% { box-shadow: 0 0 8px rgba(255, 92, 138, .25); }
+  50% { box-shadow: 0 0 22px rgba(255, 92, 138, .6); }
+}
+.shake { animation: shake .4s ease both; }
+.flipin { animation: flipin .3s ease both; }
+.letterpop { animation: letterpop .25s ease both; }
+.pcardactive { animation: glowpulse 1.8s ease-in-out infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  .resulticon, .shake, .flipin, .letterpop, .pcardactive { animation: none; }
+}

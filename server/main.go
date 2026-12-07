@@ -2,54 +2,79 @@ package main
 
 import (
 	"context"
-	_ "embed"
+	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
+
+	"breedapi/server/games"
 )
 
-//go:embed ui/index.html
-var docsHTML []byte
-
-//go:embed ui/style.css
-var docsCSS []byte
-
-//go:embed ui/app.js
-var docsJS []byte
-
-//go:embed ui/activity.html
-var activityHTML []byte
-
-//go:embed ui/sdk.js
-var sdkJS []byte
+//go:embed ui
+var uiFS embed.FS
 
 type P map[string]any
 
+type rawImg struct {
+	data []byte
+	ct   string
+}
+
 var cfg P
 
-var client = &http.Client{
-	Timeout: 15 * time.Second,
-	Transport: &http.Transport{
-		MaxIdleConnsPerHost: 4,
-		Proxy:               http.ProxyFromEnvironment,
+var dialer = &net.Dialer{
+	Control: func(network, address string, _ syscall.RawConn) error {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return err
+		}
+		ip := net.ParseIP(host)
+		if ip == nil || !publicIP(ip) {
+			return fmt.Errorf("blocked address")
+		}
+		return nil
 	},
 }
 
-var fetchClient = &http.Client{
-	Timeout: 30 * time.Second,
+var client = &http.Client{
 	Transport: &http.Transport{
 		MaxIdleConnsPerHost: 4,
-		Proxy:               http.ProxyFromEnvironment,
+		Proxy:               nil,
+		DialContext:         dialer.DialContext,
 	},
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return fmt.Errorf("too many redirects")
+		}
+		return checkPublic(req.Context(), req.URL.String())
+	},
+}
+
+var execSem = make(chan struct{}, 8)
+
+func acquire(ctx context.Context) (func(), bool) {
+	select {
+	case execSem <- struct{}{}:
+		return func() { <-execSem }, true
+	case <-ctx.Done():
+		return func() {}, false
+	}
 }
 
 var uas = [4]string{
@@ -110,6 +135,7 @@ var (
 	keysMu   sync.Mutex
 	keysMap  = map[string]int{}
 	keysMod  time.Time
+	keysSize int64
 	keysPath string
 	rateWins = map[string]*keyWin{}
 )
@@ -125,9 +151,11 @@ func loadKeysLocked() {
 	if err != nil {
 		return
 	}
-	if fi.ModTime().Equal(keysMod) {
+	if fi.ModTime().Equal(keysMod) && fi.Size() == keysSize {
 		return
 	}
+	keysMod = fi.ModTime()
+	keysSize = fi.Size()
 	b, err := os.ReadFile(keysPath)
 	if err != nil {
 		return
@@ -138,7 +166,6 @@ func loadKeysLocked() {
 	if err := json.Unmarshal(b, &f); err != nil {
 		return
 	}
-	keysMod = fi.ModTime()
 	keysMap = map[string]int{}
 	for k, v := range f.Keys {
 		lim := v.Limit
@@ -151,13 +178,78 @@ func loadKeysLocked() {
 }
 
 var openPaths = map[string]bool{
-	"/": true, "/health": true, "/sdk.js": true, "/api/token": true,
+	"/": true, "/health": true, "/api/token": true,
 	"/docs": true, "/ui/style.css": true, "/ui/app.js": true,
+	"/activity/join": true, "/activity/state": true, "/activity/move": true, "/activity/reset": true,
+	"/activity/rps/join": true, "/activity/rps/state": true, "/activity/rps/pick": true, "/activity/rps/reset": true,
+	"/activity/hangman/join": true, "/activity/hangman/state": true, "/activity/hangman/word": true, "/activity/hangman/guess": true, "/activity/hangman/reset": true,
+	"/activity/memory/join": true, "/activity/memory/state": true, "/activity/memory/flip": true, "/activity/memory/reset": true,
+	"/activity/wyr/join": true, "/activity/wyr/state": true, "/activity/wyr/vote": true, "/activity/wyr/next": true,
+	"/activity/wordrace/join": true, "/activity/wordrace/state": true, "/activity/wordrace/guess": true, "/activity/wordrace/reset": true,
+}
+
+var ipWins = map[string]*keyWin{}
+
+type logRW struct {
+	http.ResponseWriter
+	status int
+}
+
+func (l *logRW) WriteHeader(code int) {
+	l.status = code
+	l.ResponseWriter.WriteHeader(code)
+}
+
+func logHandler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		lr := &logRW{ResponseWriter: w, status: 200}
+		next.ServeHTTP(lr, r)
+		log.Printf("%s %s %d %dms %s", r.Method, r.URL.Path, lr.status, time.Since(start).Milliseconds(), r.RemoteAddr)
+	})
+}
+
+func sweepWins(m map[string]*keyWin, cur time.Time) {
+	if len(m) <= 1024 {
+		return
+	}
+	for k, w := range m {
+		if !w.start.Equal(cur) {
+			delete(m, k)
+		}
+	}
+}
+
+func ipOK(r *http.Request, limit int) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	keysMu.Lock()
+	defer keysMu.Unlock()
+	now := time.Now()
+	winStart := now.Truncate(time.Minute)
+	sweepWins(ipWins, winStart)
+	win := ipWins[host]
+	if win == nil || !win.start.Equal(winStart) {
+		win = &keyWin{start: winStart}
+		ipWins[host] = win
+	}
+	win.n++
+	return win.n <= limit
 }
 
 func authHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if openPaths[r.URL.Path] {
+		if openPaths[r.URL.Path] || strings.HasPrefix(r.URL.Path, "/ui/") {
+			if r.URL.Path == "/api/token" && !ipOK(r, 30) {
+				writeErr(w, 429, "rate limited")
+				return
+			}
+			if r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/activity/") && !ipOK(r, 600) {
+				writeErr(w, 429, "rate limited")
+				return
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -175,6 +267,7 @@ func authHandler(next http.Handler) http.Handler {
 		}
 		now := time.Now()
 		winStart := now.Truncate(time.Minute)
+		sweepWins(rateWins, winStart)
 		win := rateWins[key]
 		if win == nil || !win.start.Equal(winStart) {
 			win = &keyWin{start: winStart}
@@ -281,7 +374,51 @@ func errJ(msg string) P {
 	return P{"error": msg}
 }
 
+func publicIP(ip net.IP) bool {
+	a, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	return a.IsGlobalUnicast() && !a.IsPrivate() && !a.IsLoopback() && !a.IsLinkLocalUnicast() && !a.IsLinkLocalMulticast()
+}
+
+func checkPublic(ctx context.Context, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("blocked scheme")
+	}
+	host := u.Hostname()
+	if host == "" {
+		return fmt.Errorf("blocked address")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if !publicIP(ip) {
+			return fmt.Errorf("blocked address")
+		}
+		return nil
+	}
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+	if err != nil {
+		return err
+	}
+	if len(ips) == 0 {
+		return fmt.Errorf("blocked address")
+	}
+	for _, ip := range ips {
+		if !publicIP(ip) {
+			return fmt.Errorf("blocked address")
+		}
+	}
+	return nil
+}
+
 func getText(ctx context.Context, url, ua string) (int, string, error) {
+	if err := checkPublic(ctx, url); err != nil {
+		return 0, "", err
+	}
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return 0, "", err
@@ -292,7 +429,7 @@ func getText(ctx context.Context, url, ua string) (int, string, error) {
 		return 0, "", err
 	}
 	defer r.Body.Close()
-	b, err := io.ReadAll(r.Body)
+	b, err := io.ReadAll(io.LimitReader(r.Body, 5<<20))
 	if err != nil {
 		return r.StatusCode, "", err
 	}
@@ -300,17 +437,22 @@ func getText(ctx context.Context, url, ua string) (int, string, error) {
 }
 
 func fetch(ctx context.Context, url string) (int, []byte, string, error) {
+	if err := checkPublic(ctx, url); err != nil {
+		return 0, nil, "", err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return 0, nil, "", err
 	}
 	req.Header.Set("User-Agent", pickUA())
-	r, err := fetchClient.Do(req)
+	r, err := client.Do(req)
 	if err != nil {
 		return 0, nil, "", err
 	}
 	defer r.Body.Close()
-	b, err := io.ReadAll(r.Body)
+	b, err := io.ReadAll(io.LimitReader(r.Body, 25<<20))
 	if err != nil {
 		return r.StatusCode, nil, "", err
 	}
@@ -379,7 +521,7 @@ func dlPrefix(tag string) string {
 	if dir == "" {
 		dir = os.TempDir()
 	}
-	return filepath.Join(dir, fmt.Sprintf("%s_%d", tag, time.Now().Unix()))
+	return filepath.Join(dir, fmt.Sprintf("%s_%d_%d", tag, time.Now().UnixNano(), seed.Add(1)))
 }
 
 var routeTimeouts = map[string]int{
@@ -465,13 +607,23 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 	_, _ = w.Write(b)
 }
 
-func readP(r *http.Request) P {
-	b, _ := io.ReadAll(http.MaxBytesReader(nil, r.Body, 32*1024*1024))
+func readP(w http.ResponseWriter, r *http.Request) (P, bool) {
+	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32*1024*1024))
+	if err != nil {
+		var mb *http.MaxBytesError
+		if errors.As(err, &mb) {
+			writeErr(w, 413, "request too large")
+		} else {
+			writeErr(w, 400, "bad json")
+		}
+		return nil, false
+	}
 	var p P
 	if err := json.Unmarshal(b, &p); err != nil || p == nil {
-		p = P{}
+		writeErr(w, 400, "bad json")
+		return nil, false
 	}
-	return p
+	return p, true
 }
 
 func qval(s string) any {
@@ -507,13 +659,30 @@ var notFoundErrs = map[string]bool{
 
 func handleP(route string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, runDispatch(r.Context(), route, readP(r)))
+		p, ok := readP(w, r)
+		if !ok {
+			return
+		}
+		writeJSON(w, runDispatch(r.Context(), route, p))
 	}
 }
 
 func handlePImg(route string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		v := runDispatch(r.Context(), route, readP(r))
+		p, ok := readP(w, r)
+		if !ok {
+			return
+		}
+		v := runDispatch(r.Context(), route, p)
+		if ri, ok := v.(rawImg); ok {
+			ct := ri.ct
+			if ct == "" {
+				ct = "image/png"
+			}
+			w.Header().Set("Content-Type", ct)
+			_, _ = w.Write(ri.data)
+			return
+		}
 		if m, ok := v.(P); ok {
 			if d, has := m["data_b64"].(string); has {
 				b, err := b64dec(d)
@@ -526,6 +695,10 @@ func handlePImg(route string) http.HandlerFunc {
 					_, _ = w.Write(b)
 					return
 				}
+			}
+			if e, has := m["error"].(string); has {
+				writeErr(w, 500, e)
+				return
 			}
 		}
 		writeJSON(w, v)
@@ -564,22 +737,27 @@ func handleGFile(route string, audio bool) http.HandlerFunc {
 			writeErr(w, 500, msg)
 			return
 		}
-		b, err := os.ReadFile(path)
-		_ = os.Remove(path)
+		f, err := os.Open(path)
 		if err != nil {
-			writeErr(w, 500, err.Error())
+			_ = os.Remove(path)
+			writeErr(w, 500, "download failed")
 			return
+		}
+		defer f.Close()
+		defer os.Remove(path)
+		if info, err := f.Stat(); err == nil {
+			w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
 		}
 		ct := "video/mp4"
 		if audio {
 			ct = "audio/mpeg"
 		}
 		w.Header().Set("Content-Type", ct)
-		_, _ = w.Write(b)
+		_, _ = io.Copy(w, f)
 	}
 }
 
-func tokenExchange(ctx context.Context, code string) any {
+func tokenExchange(ctx context.Context, code, redirectURI string) any {
 	if code == "" {
 		return errJ("code is required")
 	}
@@ -590,14 +768,19 @@ func tokenExchange(ctx context.Context, code string) any {
 	}
 	body := "client_id=" + pctEnc(id) + "&client_secret=" + pctEnc(secret) +
 		"&grant_type=authorization_code&code=" + pctEnc(code)
+	if redirectURI != "" {
+		body += "&redirect_uri=" + pctEnc(redirectURI)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "POST", "https://discord.com/api/oauth2/token", strings.NewReader(body))
 	if err != nil {
-		return errJ("discord token exchange failed: " + err.Error())
+		return errJ("discord token exchange failed")
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r, err := client.Do(req)
 	if err != nil {
-		return errJ("discord token exchange failed: " + err.Error())
+		return errJ("discord token exchange failed")
 	}
 	defer r.Body.Close()
 	var v P
@@ -614,6 +797,15 @@ func tokenExchange(ctx context.Context, code string) any {
 
 func main() {
 	loadCfg()
+	games.Load()
+	games.RpsLoad()
+	games.HangmanLoad()
+	games.MemoryLoad()
+	games.WyrLoad()
+	games.WordRaceLoad()
+	if ddgsCmd() == nil {
+		log.Printf("warning: ddgs not found, search falls back to duckduckgo scraping")
+	}
 	routes = map[string]handler{
 		"search/web":            hSearchWeb,
 		"search/images":         hSearchImages,
@@ -641,13 +833,10 @@ func main() {
 		"util/ocr":            hOcr,
 		"util/svg":            hSvg,
 		"util/zip":            hZip,
-		"activity/token": func(ctx context.Context, p P) any {
-			return tokenExchange(ctx, str(p, "code"))
-		},
-		"fun/caption": hCaption,
-		"fun/img2gif": hImg2Gif,
-		"fun/vid2gif": hVid2Gif,
-		"fun/quote":   hQuote,
+		"fun/caption":         hCaption,
+		"fun/img2gif":         hImg2Gif,
+		"fun/vid2gif":         hVid2Gif,
+		"fun/quote":           hQuote,
 		"fun/quote/fonts": func(ctx context.Context, p P) any {
 			return P{"fonts": []string{"poppins.semibold.ttf", "Banita.ttf", "Qilka-Bold copy.otf", "impact.ttf", "DancingScript.ttf"}}
 		},
@@ -663,30 +852,50 @@ func main() {
 	})
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		id := envOr("DISCORD_CLIENT_ID", cfgGet("discord_client_id"))
-		html := strings.ReplaceAll(string(activityHTML), "__CLIENT_ID__", id)
+		b, _ := uiFS.ReadFile("ui/activity.html")
+		html := strings.ReplaceAll(string(b), "__CLIENT_ID__", id)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = io.WriteString(w, html)
 	})
-	mux.HandleFunc("GET /sdk.js", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		_, _ = w.Write(sdkJS)
-	})
 	mux.HandleFunc("POST /api/token", func(w http.ResponseWriter, r *http.Request) {
-		p := readP(r)
-		writeJSON(w, tokenExchange(r.Context(), str(p, "code")))
+		p, ok := readP(w, r)
+		if !ok {
+			return
+		}
+		writeJSON(w, tokenExchange(r.Context(), str(p, "code"), str(p, "redirect_uri")))
 	})
+	mux.HandleFunc("POST /activity/join", games.Join)
+	mux.HandleFunc("GET /activity/state", games.State)
+	mux.HandleFunc("POST /activity/move", games.Move)
+	mux.HandleFunc("POST /activity/reset", games.Reset)
+	mux.HandleFunc("POST /activity/rps/join", games.RpsJoin)
+	mux.HandleFunc("GET /activity/rps/state", games.RpsState)
+	mux.HandleFunc("POST /activity/rps/pick", games.RpsPick)
+	mux.HandleFunc("POST /activity/rps/reset", games.RpsReset)
+	mux.HandleFunc("POST /activity/hangman/join", games.HangmanJoin)
+	mux.HandleFunc("GET /activity/hangman/state", games.HangmanState)
+	mux.HandleFunc("POST /activity/hangman/word", games.HangmanWord)
+	mux.HandleFunc("POST /activity/hangman/guess", games.HangmanGuess)
+	mux.HandleFunc("POST /activity/hangman/reset", games.HangmanReset)
+	mux.HandleFunc("POST /activity/memory/join", games.MemoryJoin)
+	mux.HandleFunc("GET /activity/memory/state", games.MemoryState)
+	mux.HandleFunc("POST /activity/memory/flip", games.MemoryFlip)
+	mux.HandleFunc("POST /activity/memory/reset", games.MemoryReset)
+	mux.HandleFunc("POST /activity/wyr/join", games.WyrJoin)
+	mux.HandleFunc("GET /activity/wyr/state", games.WyrState)
+	mux.HandleFunc("POST /activity/wyr/vote", games.WyrVote)
+	mux.HandleFunc("POST /activity/wyr/next", games.WyrNext)
+	mux.HandleFunc("POST /activity/wordrace/join", games.WordRaceJoin)
+	mux.HandleFunc("GET /activity/wordrace/state", games.WordRaceState)
+	mux.HandleFunc("POST /activity/wordrace/guess", games.WordRaceGuess)
+	mux.HandleFunc("POST /activity/wordrace/reset", games.WordRaceReset)
 	mux.HandleFunc("GET /docs", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write(docsHTML)
+		b, _ := uiFS.ReadFile("ui/index.html")
+		_, _ = w.Write(b)
 	})
-	mux.HandleFunc("GET /ui/style.css", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-		_, _ = w.Write(docsCSS)
-	})
-	mux.HandleFunc("GET /ui/app.js", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		_, _ = w.Write(docsJS)
-	})
+	uiSub, _ := fs.Sub(uiFS, "ui")
+	mux.Handle("GET /ui/", http.StripPrefix("/ui/", http.FileServerFS(uiSub)))
 	mux.HandleFunc("POST /search/web", handleP("search/web"))
 	mux.HandleFunc("POST /search/images", handleP("search/images"))
 	mux.HandleFunc("GET /spotify/token", handleG("spotify/token"))
@@ -731,8 +940,25 @@ func main() {
 	}
 	addr := fmt.Sprintf(":%d", port)
 	log.Printf("listening on %s", addr)
-	srv := &http.Server{Addr: addr, Handler: authHandler(mux)}
-	if err := srv.ListenAndServe(); err != nil {
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           logHandler(authHandler(mux)),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(sctx); err != nil {
+			log.Printf("shutdown: %v", err)
+		} else {
+			log.Printf("shutdown ok")
+		}
+	}()
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
 }

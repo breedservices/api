@@ -12,6 +12,11 @@ fi
 if command -v nix > /dev/null; then
   echo "== nix flake lock =="
   nix flake update || true
+  echo "warning: flake.nix vendorHash/npmDepsHash may need refresh from build error output"
+fi
+
+if command -v npm > /dev/null && [ -d "$ROOT/TS" ]; then
+  (cd "$ROOT/TS" && npm install --package-lock-only --ignore-scripts) || true
 fi
 
 if command -v uv > /dev/null; then

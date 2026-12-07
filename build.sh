@@ -13,6 +13,17 @@ for bin in yt-dlp ffmpeg tesseract; do
   fi
 done
 
+echo "== Frontend =="
+if command -v bun > /dev/null; then
+  rm -rf "$ROOT/server/ui/assets"
+  (cd "$ROOT/TS" && bun install --frozen-lockfile && bun run build)
+elif command -v npm > /dev/null; then
+  rm -rf "$ROOT/server/ui/assets"
+  (cd "$ROOT/TS" && npm ci --ignore-scripts && npm run build)
+else
+  echo "warning: bun/npm not found, using existing server/ui assets" >&2
+fi
+
 echo "== Go =="
 CGO_ENABLED=0 go build -trimpath -o serve ./server
 echo "BUILD OK"

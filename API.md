@@ -66,6 +66,7 @@ Missing or unknown key: 401. Over the limit: 429 with `Retry-After`.
 
 Static pages (`/`, `/sdk.js`, `/docs`, `/health`, `/api/token`) are open
 so the Discord Activity and docs page can load.
+Activity routes (`/activity/...`) need a Discord Bearer token, verified server-side.
 
 ## Python client
 
@@ -98,6 +99,7 @@ GET (query string params):
 | /soundcloud/download/audio | Audio download (file response) |
 | /tiktok/latest | Latest TikToks for a user |
 | /utility/dominant-color | Dominant color of an image |
+| /activity/state | Tic-tac-toe game state (`?instance=&id=`) |
 | /fun/quote/fonts | Available quote fonts |
 
 POST (JSON body):
@@ -118,6 +120,9 @@ POST (JSON body):
 | /levelling/leaderboard | Leaderboard image |
 | /stats/dashboard | Stats dashboard image |
 | /api/token | Discord Activity OAuth code exchange (`{code}` → `{access_token}`) |
+| /activity/join | Join tic-tac-toe game for an activity instance (`{instance,id,name}`) |
+| /activity/move | Make a tic-tac-toe move (`{instance,id,cell}`) |
+| /activity/reset | Reset the tic-tac-toe board (`{instance,id}`) |
 
 Activity page is served at `GET /` (Embedded App SDK glue, `/sdk.js` vendored).
 Set `discord_client_id`/`discord_client_secret` in config, or env

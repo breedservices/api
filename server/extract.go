@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -13,16 +14,17 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 func cred(p P, key, fb string) string {
-	if s, ok := p[key].(string); ok && s != "" {
-		return s
-	}
-	if v := os.Getenv(strings.ToUpper(key)); v != "" {
-		return v
-	}
-	if v := cfgGet(key); v != "" {
+	for _, v := range []string{os.Getenv(strings.ToUpper(key)), cfgGet(key)} {
+		if v == "" {
+			continue
+		}
+		if strings.Contains(v, ";") || strings.IndexFunc(v, unicode.IsSpace) >= 0 {
+			return fb
+		}
 		return v
 	}
 	return fb
@@ -44,9 +46,8 @@ func baseArgs(url string, p P) []string {
 		"--force-ipv4",
 		"--user-agent",
 		uaFor(url),
-		"--no-check-certificate",
 	}
-	if c, ok := p["cookies"].(string); ok {
+	if c := cfgGet("cookies"); c != "" {
 		if _, err := os.Stat(c); err == nil {
 			a = append(a, "--cookies", c)
 		}
@@ -75,22 +76,60 @@ func baseArgs(url string, p P) []string {
 }
 
 func redact(args []string) []string {
+	marks := []string{"youtube:po_token=", "youtube:visitor_data=", "soundcloud:client_id="}
 	out := make([]string, len(args))
 	for i, a := range args {
-		if strings.HasPrefix(a, "youtube:po_token=") || strings.HasPrefix(a, "youtube:visitor_data=") || strings.HasPrefix(a, "soundcloud:client_id=") {
-			name := strings.SplitN(a, "=", 2)[0]
-			if name == "" {
-				name = "?"
+		s := a
+		for _, m := range marks {
+			pos := 0
+			for {
+				j := strings.Index(s[pos:], m)
+				if j < 0 {
+					break
+				}
+				j += pos
+				start := j + len(m)
+				rest := s[start:]
+				end := strings.Index(rest, ";")
+				if end < 0 {
+					end = len(rest)
+				}
+				s = s[:start] + "<redacted>" + rest[end:]
+				pos = start + len("<redacted>")
 			}
-			out[i] = fmt.Sprintf("%s<redacted>", name)
-		} else {
-			out[i] = a
 		}
+		out[i] = s
 	}
 	return out
 }
 
+type limitWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (l *limitWriter) Write(p []byte) (int, error) {
+	orig := len(p)
+	if l.n <= 0 {
+		return orig, nil
+	}
+	if int64(len(p)) > l.n {
+		p = p[:l.n]
+	}
+	n, err := l.w.Write(p)
+	l.n -= int64(n)
+	if err != nil {
+		return n, err
+	}
+	return orig, nil
+}
+
 func runYtdlp(ctx context.Context, args []string) (any, error) {
+	rel, ok := acquire(ctx)
+	if !ok {
+		return nil, fmt.Errorf("yt-dlp failed")
+	}
+	defer rel()
 	start := time.Now()
 	target := ""
 	for i := len(args) - 1; i >= 0; i-- {
@@ -100,10 +139,13 @@ func runYtdlp(ctx context.Context, args []string) (any, error) {
 			break
 		}
 	}
+	if len(args) > 0 {
+		args = append(append([]string{}, args[:len(args)-1]...), "--", args[len(args)-1])
+	}
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stdout = &limitWriter{w: &stdout, n: 10 << 20}
+	cmd.Stderr = &limitWriter{w: &stderr, n: 64 << 10}
 	err := cmd.Run()
 	ms := time.Since(start).Milliseconds()
 	if err != nil {
@@ -322,12 +364,13 @@ func normScPlaylist(d any, url string) P {
 
 func scExtract(ctx context.Context, url string, p P, flat bool) any {
 	args := baseArgs(url, p)
-	args = append(args, "-J", url)
+	args = append(args, "-J")
 	if flat {
 		args = append(args, "--flat-playlist")
 	} else {
 		args = append(args, "--no-playlist")
 	}
+	args = append(args, url)
 	v, err := runYtdlp(ctx, args)
 	if err != nil {
 		return nil
@@ -405,6 +448,9 @@ func hYtSearch(ctx context.Context, p P) any {
 
 func hYtVideo(ctx context.Context, p P) any {
 	url := str(p, "url")
+	if err := checkPublic(ctx, url); err != nil {
+		return errJ("bad url")
+	}
 	args := baseArgs(url, p)
 	args = append(args, "-J", "--no-playlist", url)
 	v, err := runYtdlp(ctx, args)
@@ -416,6 +462,14 @@ func hYtVideo(ctx context.Context, p P) any {
 
 func downloadVideo(ctx context.Context, p P, prefix string, audio bool) P {
 	url := str(p, "url")
+	if err := checkPublic(ctx, url); err != nil {
+		return errJ("bad url")
+	}
+	rel, ok := acquire(ctx)
+	if !ok {
+		return errJ("download failed")
+	}
+	defer rel()
 	outtmpl := fmt.Sprintf("%s.%%(ext)s", prefix)
 	args := baseArgs(url, p)
 	args = append(args, "-o", outtmpl, "--no-playlist")
@@ -424,27 +478,37 @@ func downloadVideo(ctx context.Context, p P, prefix string, audio bool) P {
 	} else {
 		args = append(args, "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best", "--merge-output-format", "mp4")
 	}
-	args = append(args, url)
+	args = append(args, "--", url)
+	dir := filepath.Dir(prefix)
+	base := filepath.Base(prefix)
+	cleanup := func() {
+		if rd, err := os.ReadDir(dir); err == nil {
+			for _, e := range rd {
+				if strings.HasPrefix(e.Name(), base) {
+					_ = os.Remove(filepath.Join(dir, e.Name()))
+				}
+			}
+		}
+	}
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
 	if err := cmd.Run(); err == nil {
-		dir := filepath.Dir(prefix)
-		base := filepath.Base(prefix)
 		if rd, err := os.ReadDir(dir); err == nil {
 			for _, e := range rd {
 				name := e.Name()
-				if !strings.HasPrefix(name, base) {
+				if !strings.HasPrefix(name, base) || strings.HasSuffix(name, ".part") {
 					continue
 				}
 				full := filepath.Join(dir, name)
 				info, err := e.Info()
 				if err != nil || info.Size() > 195*1024*1024 {
-					_ = os.Remove(full)
+					cleanup()
 					return errJ("file too large")
 				}
 				return P{"path": full}
 			}
 		}
 	}
+	cleanup()
 	return errJ("download failed")
 }
 
@@ -466,6 +530,9 @@ func hScSearch(ctx context.Context, p P) any {
 
 func hScTrack(ctx context.Context, p P) any {
 	url := str(p, "url")
+	if err := checkPublic(ctx, url); err != nil {
+		return errJ("bad url")
+	}
 	v := scExtract(ctx, url, p, false)
 	if v == nil {
 		return errJ("track not found")
@@ -475,8 +542,13 @@ func hScTrack(ctx context.Context, p P) any {
 
 func hScUser(ctx context.Context, p P) any {
 	url := str(p, "url")
-	v := scExtract(ctx, url, p, true)
-	if v == nil {
+	if err := checkPublic(ctx, url); err != nil {
+		return errJ("bad url")
+	}
+	args := baseArgs(url, p)
+	args = append(args, "-J", "--flat-playlist", "--playlist-end", "1", url)
+	v, err := runYtdlp(ctx, args)
+	if err != nil || v == nil {
 		return errJ("user not found")
 	}
 	return normScUser(v, url)
@@ -484,6 +556,9 @@ func hScUser(ctx context.Context, p P) any {
 
 func hScPlaylist(ctx context.Context, p P) any {
 	url := str(p, "url")
+	if err := checkPublic(ctx, url); err != nil {
+		return errJ("bad url")
+	}
 	v := scExtract(ctx, url, p, true)
 	if v == nil {
 		return errJ("playlist not found")
@@ -493,6 +568,9 @@ func hScPlaylist(ctx context.Context, p P) any {
 
 func hScUsertracks(ctx context.Context, p P) any {
 	url := str(p, "url")
+	if err := checkPublic(ctx, url); err != nil {
+		return errJ("bad url")
+	}
 	count := clampN(num(p, "count", 5), 1, 50)
 	target := url
 	if !strings.Contains(url, "/tracks") {
@@ -509,6 +587,9 @@ func hScUsertracks(ctx context.Context, p P) any {
 
 func hScRelated(ctx context.Context, p P) any {
 	url := str(p, "url")
+	if err := checkPublic(ctx, url); err != nil {
+		return errJ("bad url")
+	}
 	count := clampN(num(p, "count", 5), 1, 50)
 	target := fmt.Sprintf("scsearch%d:related:%s", count, url)
 	args := baseArgs(target, p)
@@ -522,12 +603,20 @@ func hScRelated(ctx context.Context, p P) any {
 
 func hTikTok(ctx context.Context, p P) any {
 	uid := strings.TrimLeft(str(p, "user_id"), "@")
+	if uid == "" {
+		return errJ("bad url")
+	}
+	for _, c := range uid {
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-') {
+			return errJ("bad url")
+		}
+	}
 	url := fmt.Sprintf("https://www.tiktok.com/@%s", uid)
 	args := baseArgs(url, p)
 	args = append(args, "-J", "--flat-playlist", "--playlist-items", "1", "--lazy-playlist", url)
 	v, err := runYtdlp(ctx, args)
 	if err != nil {
-		return errJ(err.Error())
+		return errJ("tiktok lookup failed")
 	}
 	entries := entriesOf(v)
 	if len(entries) > 0 && entries[0] != nil {

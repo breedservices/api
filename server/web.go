@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,15 +33,35 @@ var ddgsArgs []string
 func ddgsCmd() []string {
 	ddgsOnce.Do(func() {
 		for _, c := range []string{os.Getenv("DDGS_PY"), cfgGet("ddgs_py")} {
-			if c == "" {
+			fields := strings.Fields(c)
+			if len(fields) == 0 {
 				continue
 			}
-			if c == "uv" || strings.HasSuffix(c, "uv") {
-				ddgsArgs = []string{c, "run", "--with", "ddgs", "python", "-c"}
-				return
+			base := filepath.Base(fields[0])
+			if base == "uv" || base == "uvx" {
+				if _, err := exec.LookPath(fields[0]); err == nil {
+					args := append([]string{}, fields...)
+					if len(args) == 1 {
+						if base == "uv" {
+							args = append(args, "run", "--with", "ddgs", "python", "-c")
+						} else {
+							args = append(args, "--with", "ddgs", "python", "-c")
+						}
+					}
+					ddgsArgs = args
+					return
+				}
+				continue
 			}
-			if _, err := exec.LookPath(c); err == nil {
-				ddgsArgs = []string{c}
+			if base == "ddgs" {
+				if _, err := exec.LookPath(fields[0]); err == nil {
+					ddgsArgs = []string{fields[0]}
+					return
+				}
+				continue
+			}
+			if _, err := exec.LookPath(fields[0]); err == nil {
+				ddgsArgs = []string{fields[0]}
 				return
 			}
 		}
@@ -84,8 +106,15 @@ func ddgsRun(ctx context.Context, kind, query string, max int, safe string) (any
 	}
 	cmd := exec.CommandContext(ctx, h[0], args...)
 	cmd.Env = append(os.Environ(), "DDGS_Q="+query, "DDGS_N="+strconv.Itoa(max), "DDGS_S="+safe)
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
 	out, err := cmd.Output()
 	if err != nil {
+		tail := errBuf.String()
+		if len(tail) > 200 {
+			tail = tail[:200]
+		}
+		log.Printf("ddgs %s failed: %v %s", kind, err, tail)
 		return nil, false
 	}
 	var v any
@@ -120,7 +149,7 @@ func ddgText(ctx context.Context, query string, max int) any {
 	}
 	st, body, err := getText(ctx, "https://html.duckduckgo.com/html/?q="+pctEnc(query), pickUA())
 	if err != nil {
-		return P{"results": []any{}, "error": err.Error()}
+		return P{"results": []any{}, "error": "upstream failed"}
 	}
 	if st != 200 {
 		return P{"results": []any{}, "error": fmt.Sprintf("ddg http %d", st)}
@@ -201,7 +230,7 @@ func ddgImages(ctx context.Context, query string, max int) any {
 	}
 	st, html, err := getText(ctx, "https://duckduckgo.com/?q="+pctEnc(query)+"&iax=images&ia=images", pickUA())
 	if err != nil {
-		return P{"results": []any{}, "error": err.Error()}
+		return P{"results": []any{}, "error": "upstream failed"}
 	}
 	if st != 200 {
 		return P{"results": []any{}, "error": fmt.Sprintf("ddg http %d", st)}
@@ -229,7 +258,7 @@ func ddgImages(ctx context.Context, query string, max int) any {
 	url := "https://duckduckgo.com/i.js?l=us-en&o=json&q=" + pctEnc(query) + "&vqd=" + pctEnc(vqd) + "&f=,,,,,&p=1&v7exp=a"
 	st, body, err := getText(ctx, url, pickUA())
 	if err != nil {
-		return P{"results": []any{}, "error": err.Error()}
+		return P{"results": []any{}, "error": "upstream failed"}
 	}
 	if st != 200 {
 		return P{"results": []any{}, "error": fmt.Sprintf("ddg http %d", st)}
@@ -244,11 +273,27 @@ func ddgImages(ctx context.Context, query string, max int) any {
 }
 
 func hSearchWeb(ctx context.Context, p P) any {
-	return ddgText(ctx, str(p, "query"), num(p, "max_results", 3))
+	q := str(p, "query")
+	if q == "" {
+		q = str(p, "q")
+	}
+	n := num(p, "max_results", 0)
+	if n == 0 {
+		n = num(p, "count", 3)
+	}
+	return ddgText(ctx, q, n)
 }
 
 func hSearchImages(ctx context.Context, p P) any {
-	return ddgImages(ctx, str(p, "query"), num(p, "max_results", 10))
+	q := str(p, "query")
+	if q == "" {
+		q = str(p, "q")
+	}
+	n := num(p, "max_results", 0)
+	if n == 0 {
+		n = num(p, "count", 10)
+	}
+	return ddgImages(ctx, q, n)
 }
 
 var spotMu sync.Mutex
@@ -258,12 +303,10 @@ var spotOK bool
 
 func hSpotify(ctx context.Context, p P) any {
 	spotMu.Lock()
+	defer spotMu.Unlock()
 	if spotOK && spotExp > time.Now().UnixMilli()+60000 && spotTok != "" {
-		tok, exp := spotTok, spotExp
-		spotMu.Unlock()
-		return P{"accessToken": tok, "accessTokenExpirationTimestampMs": exp}
+		return P{"accessToken": spotTok, "accessTokenExpirationTimestampMs": spotExp}
 	}
-	spotMu.Unlock()
 	st, body, err := getText(ctx, "https://open.spotify.com/get_access_token?reason=transport&productType=web_player", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 	if err != nil {
 		st = 0
@@ -291,9 +334,7 @@ func hSpotify(ctx context.Context, p P) any {
 	if !ok1 || !ok2 {
 		return errJ("bad spotify payload")
 	}
-	spotMu.Lock()
 	spotTok, spotExp, spotOK = at, exp, true
-	spotMu.Unlock()
 	return P{"accessToken": at, "accessTokenExpirationTimestampMs": exp}
 }
 
@@ -308,7 +349,7 @@ func hBible(ctx context.Context, p P) any {
 	url := fmt.Sprintf("https://scriptura-api.com/api/verse?book=%s&chapter=%d&verse=%s&version=%s", pctEnc(book), chapter, pctEnc(verse), pctEnc(version))
 	st, t, err := getText(ctx, url, pickUA())
 	if err != nil {
-		return errJ(err.Error())
+		return errJ("upstream failed")
 	}
 	if st != 200 {
 		return errJ(fmt.Sprintf("verse not found (%d)", st))
@@ -335,7 +376,7 @@ func hBibleRandom(ctx context.Context, p P) any {
 	}
 	st, t, err := getText(ctx, "https://scriptura-api.com/api/random?version="+pctEnc(version), pickUA())
 	if err != nil {
-		return errJ(err.Error())
+		return errJ("upstream failed")
 	}
 	if st != 200 {
 		return errJ(fmt.Sprintf("verse not found (%d)", st))
@@ -356,7 +397,7 @@ func hQuran(ctx context.Context, p P) any {
 	ayah := num(p, "ayah", 1)
 	st, t, err := getText(ctx, fmt.Sprintf("https://api.alquran.cloud/v1/ayah/%d:%d/en.pickthall", surah, ayah), pickUA())
 	if err != nil {
-		return errJ(err.Error())
+		return errJ("upstream failed")
 	}
 	if st != 200 {
 		return errJ(fmt.Sprintf("ayah not found (%d)", st))
@@ -370,7 +411,7 @@ func hQuran(ctx context.Context, p P) any {
 func hQuranRandom(ctx context.Context, p P) any {
 	st, t, err := getText(ctx, "https://api.alquran.cloud/v1/ayah/random/editions/quran-uthmani,en.asad", pickUA())
 	if err != nil {
-		return errJ(err.Error())
+		return errJ("upstream failed")
 	}
 	if st != 200 {
 		return errJ(fmt.Sprintf("ayah not found (%d)", st))
