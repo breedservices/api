@@ -1,0 +1,6 @@
+{
+  "keys": {
+    "change-me-long-random-key": { "limit": 60 },
+    "bot-key": { "limit": 600 }
+  }
+}

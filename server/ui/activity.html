@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>breed games</title>
+<style>
+  body { background:#1e1f22; color:#dbdee1; font-family:sans-serif; margin:2rem; }
+  code { color:#00a8fc; }
+  #app { white-space:pre-wrap; }
+</style>
+</head>
+<body>
+<div id="app">loading…</div>
+<script type="module">
+import { DiscordSDK } from "/sdk.js";
+
+const CLIENT_ID = "__CLIENT_ID__";
+const app = document.getElementById("app");
+
+async function setup() {
+  if (!CLIENT_ID) throw new Error("set DISCORD_CLIENT_ID on the api server");
+  const discordSdk = new DiscordSDK(CLIENT_ID);
+  await discordSdk.ready();
+
+  const { code } = await discordSdk.commands.authorize({
+    client_id: CLIENT_ID,
+    response_type: "code",
+    state: "",
+    prompt: "none",
+    scope: ["identify"],
+  });
+
+  let res = await fetch("/.proxy/api/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code }),
+  });
+  if (!res.ok) {
+    res = await fetch("/api/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code }),
+    });
+  }
+  const { access_token, error } = await res.json();
+  if (!access_token) throw new Error(error || "token exchange failed");
+
+  const auth = await discordSdk.commands.authenticate({ access_token });
+  if (!auth) throw new Error("authenticate failed");
+
+  app.textContent = "hello, " + auth.user.username + "\nactivity auth ok";
+}
+
+setup().catch((e) => { app.textContent = "error: " + e.message; });
+</script>
+</body>
+</html>
